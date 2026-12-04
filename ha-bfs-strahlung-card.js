@@ -3,18 +3,27 @@
  * Daten: Bundesamt für Strahlenschutz (ODL-Messnetz), dl-de/by-2-0 · Karte: © OpenStreetMap-Mitwirkende
  * MIT-Lizenz
  */
-const V = "0.1.0";
+const V = "0.2.0";
 const URLS = ["https://www.imis.bfs.de/ogc/opendata/ows", "https://www.imis.bfs.de/geoserver-public/opendata/wfs"];
 const QUERY = "?service=WFS&version=1.1.0&request=GetFeature&typeName=opendata:odlinfo_odl_1h_latest&outputFormat=application/json";
 const TAKT = 15 * 60000;
 const STANDARD = {
   title: "Strahlung", zone: "zone.home", radius_km: 50, map_height: 400, dark_map: true,
+  history: "show", history_entity: "auto", explanation: "show",
   tile_url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", tile_attribution: "",
 };
 const FELDER = {
   title: "Überschrift", zone: "Mittelpunkt (Zone)", radius_km: "Umkreis in km",
   map_height: "Kartenhöhe in Pixeln", dark_map: "Karte abdunkeln",
+  history: "30-Tage-Verlauf", history_entity: "Station im Verlauf", explanation: "Erklärung „Wo wir stehen“",
 };
+const ANZEIGE = [
+  { value: "show", label: "Angezeigt" },
+  { value: "collapsed", label: "Eingeklappt" },
+  { value: "hidden", label: "Ausgeblendet" },
+];
+const TAGE = 30;
+const INTEGRATION = "https://github.com/Q14siX/bfs_odl";
 // Obergrenzen in µSv/h
 const STUFEN = [
   { bis: 0.2, name: "Normal", bereich: "bis 0,2 µSv/h", farbe: "#4caf50", text: "Natürliche Strahlung." },
@@ -40,6 +49,28 @@ const py = (lat, z) => {
   const s = Math.sin((lat * Math.PI) / 180);
   return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 256 * 2 ** z;
 };
+
+// Sensoren der Integration BfS ODL, nach Entfernung zum Mittelpunkt sortiert
+function sensoren(hass, zone) {
+  const mitte = hass.states[zone]?.attributes;
+  return Object.values(hass.states)
+    .filter((e) => e.entity_id.startsWith("sensor.") && e.attributes.station_code && String(e.attributes.data_layer).startsWith("opendata:odlinfo"))
+    .map((e) => {
+      const a = e.attributes;
+      return {
+        id: e.entity_id, name: a.station_name || a.friendly_name || e.entity_id,
+        lat: Number(a.latitude), lon: Number(a.longitude), aktiv: Number.isFinite(parseFloat(e.state)),
+        km: mitte && a.latitude != null ? entfernung(mitte.latitude, mitte.longitude, Number(a.latitude), Number(a.longitude)) : Infinity,
+      };
+    })
+    .sort((x, y) => x.km - y.km);
+}
+// Beginn jedes der letzten TAGE Kalendertage (Ortszeit), ältester zuerst
+function tage() {
+  const h = new Date();
+  return Array.from({ length: TAGE }, (_, i) => new Date(h.getFullYear(), h.getMonth(), h.getDate() - (TAGE - 1 - i)));
+}
+const datum = (d) => d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" });
 
 // Ein gemeinsamer Abruf für alle Karten
 let cache = null;
@@ -68,6 +99,8 @@ class BfsStrahlungCard extends HTMLElement {
   setConfig(config) {
     this._config = { ...STANDARD, ...config };
     this._z = this._mitte = null;
+    this._wahlSensor = null;
+    this._offen = {};
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this._stationen = null;
     this._liste = false;
@@ -142,6 +175,13 @@ class BfsStrahlungCard extends HTMLElement {
     const anteil = Math.min(1, Math.max(0, Math.log(hoch.wert / unten) / Math.log(oben / unten)));
     const pos = ((ges + anteil) / STUFEN.length) * 100;
 
+    const erklaerung = `
+      <div class="hoechst">Höchster Wert: ${zahl(hoch.wert)} µSv/h</div>
+      <div class="skala">${STUFEN.map((x) => `<i style="background:${x.farbe}"></i>`).join("")}<em style="left:${pos}%"></em></div>
+      ${STUFEN.map((x, i) => `<div class="stufe"><i style="background:${x.farbe}"></i><div>
+        <b>${x.name}</b> <small>${x.bereich}</small>${anzahl[i] ? ` <b>${anzahl[i]} ${anzahl[i] === 1 ? "Station" : "Stationen"}</b>` : ""}<br>${x.text}</div></div>`).join("")}
+    `;
+
     this.shadowRoot.innerHTML = `<style>${CSS}</style>
     <ha-card>
       <div class="banner" style="--s:${STUFEN[ges].farbe}">
@@ -166,23 +206,105 @@ class BfsStrahlungCard extends HTMLElement {
           : `<span class="osm">${esc(c.tile_attribution || "© OpenStreetMap-Mitwirkende")}</span>`}
       </div>
       <div class="wahl"></div>
-      <div class="abschnitt">Wo wir stehen</div>
-      <div class="hoechst">Höchster Wert: ${zahl(hoch.wert)} µSv/h</div>
-      <div class="skala">${STUFEN.map((x) => `<i style="background:${x.farbe}"></i>`).join("")}<em style="left:${pos}%"></em></div>
-      ${STUFEN.map((x, i) => `<div class="stufe"><i style="background:${x.farbe}"></i><div>
-        <b>${x.name}</b> <small>${x.bereich}</small>${anzahl[i] ? ` <b>${anzahl[i]} ${anzahl[i] === 1 ? "Station" : "Stationen"}</b>` : ""}<br>${x.text}</div></div>`).join("")}
-      <details ${this._liste ? "open" : ""}><summary>Stationen nach Entfernung</summary>
+      ${this._teil("history", `Verlauf ${TAGE} Tage`, `<div class="verlauf"></div>`)}
+      ${this._teil("explanation", "Wo wir stehen", erklaerung)}
+      <details class="liste" ${this._liste ? "open" : ""}><summary>Stationen nach Entfernung</summary>
         ${s.map((x) => `<div class="zeile"><i style="background:${STUFEN[stufe(x.wert)].farbe}"></i><span>${esc(x.name)}</span><small>${Math.round(x.km)} km</small><b>${zahl(x.wert)}</b></div>`).join("")}
       </details>
       <div class="quelle ${alt || this._fehler ? "warn" : ""}">${this._fehler ? "Aktualisierung fehlgeschlagen · " : ""}Stand ${stand.toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })} Uhr${alt ? " (veraltet)" : ""} · Quelle: <a href="https://odlinfo.bfs.de" target="_blank" rel="noreferrer">Bundesamt für Strahlenschutz</a>, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noreferrer">dl-de/by-2-0</a></div>
     </ha-card>`;
     this._ereignisse();
+    this._verlauf();
+  }
+
+  // Abschnitt je nach Einstellung offen, einklappbar oder gar nicht ausgeben
+  _teil(name, titel, inhalt) {
+    const modus = this._config[name];
+    if (modus === "hidden") return "";
+    if (modus === "collapsed") return `<details class="falt" data-teil="${name}" ${this._offen[name] ? "open" : ""}><summary>${titel}</summary>${inhalt}</details>`;
+    return name === "history" ? inhalt : `<div class="abschnitt">${titel}</div>${inhalt}`;
+  }
+
+  _sensor(liste) {
+    const fest = this._config.history_entity;
+    const finde = (id) => liste.find((x) => x.id === id);
+    return finde(this._wahlSensor) || finde(fest) || liste.find((x) => x.aktiv && x.km <= this._config.radius_km) || liste.find((x) => x.aktiv) || liste[0];
+  }
+
+  async _verlauf() {
+    const el = this.shadowRoot.querySelector(".verlauf");
+    if (!el) return;
+    const zu = el.closest("details");
+    if (zu && !zu.open) return; // eingeklappt: Statistik erst beim Öffnen laden
+    const alle = sensoren(this._hass, this._config.zone);
+    // Eine fest gewählte Station bleibt auch dann wählbar, wenn ihr Sensor gerade keine Attribute liefert
+    const fest = this._config.history_entity;
+    if (fest && fest !== "auto" && !alle.some((x) => x.id === fest) && this._hass.states[fest]) {
+      alle.push({ id: fest, name: this._hass.states[fest].attributes.friendly_name || fest, km: Infinity, aktiv: false });
+    }
+    const kopf = zu ? "" : `<div class="abschnitt">Verlauf ${TAGE} Tage</div>`;
+    if (!alle.length) {
+      el.innerHTML = `${kopf}<div class="leer">Für den Verlauf wird die Integration <a href="${INTEGRATION}" target="_blank" rel="noreferrer">BfS ODL</a> benötigt.</div>`;
+      return;
+    }
+    const w = this._sensor(alle);
+    const liste = alle.filter((x) => x === w || (x.aktiv && x.km <= this._config.radius_km));
+    const knoepfe = liste.length > 1
+      ? `<div class="reiter">${liste.map((x) => `<button data-id="${esc(x.id)}" class="${x === w ? "an" : ""}" aria-pressed="${x === w}">${esc(x.name)}</button>`).join("")}</div>`
+      : "";
+    const titel = `${kopf}${knoepfe}<div class="wer">${esc(w.name)}${Number.isFinite(w.km) ? ` · ${Math.round(w.km)} km` : ""} · Tagesmaximum</div>`;
+    const lauf = (this._lauf = (this._lauf || 0) + 1);
+    const zeigen = (inhalt) => {
+      el.innerHTML = titel + inhalt;
+      el.querySelectorAll(".reiter button").forEach((b) => b.addEventListener("click", () => {
+        this._wahlSensor = b.dataset.id;
+        this._verlauf();
+      }));
+    };
+    // Während des Ladens das bisherige Diagramm stehen lassen, damit nichts springt
+    if (!el.firstChild) zeigen(`<div class="leer">Lade Statistik …</div>`);
+    const t = tage();
+    let werte;
+    try {
+      const antwort = await this._hass.callWS({
+        type: "recorder/statistics_during_period",
+        start_time: t[0].toISOString(),
+        statistic_ids: [w.id],
+        period: "day",
+        types: ["max"],
+      });
+      werte = new Map((antwort[w.id] || []).filter((x) => x.max != null).map((x) => [new Date(x.start).toDateString(), x.max]));
+    } catch (e) {
+      if (lauf === this._lauf && el.isConnected) zeigen(`<div class="leer">Statistik nicht abrufbar (${esc(e.message || e.code || e)}).</div>`);
+      return;
+    }
+    if (lauf !== this._lauf || !el.isConnected) return;
+    const reihe = t.map((d) => ({ d, v: werte.get(d.toDateString()) }));
+    const da = reihe.filter((x) => x.v != null);
+    if (!da.length) return zeigen(`<div class="leer">Noch keine Statistik für diese Station.</div>`);
+    const spitze = da.reduce((a, b) => (b.v > a.v ? b : a));
+    const oben = Math.max(0.25, spitze.v * 1.1);
+    const info = `Höchster Tag: ${datum(spitze.d)} · ${zahl(spitze.v)} µSv/h`;
+    zeigen(`<div class="diagramm">
+        <div class="grenze" style="bottom:${(0.2 / oben) * 100}%"><span>0,2</span></div>
+        ${reihe.map((x) => {
+          const text = `${datum(x.d)}: ${x.v == null ? "keine Daten" : `max. ${zahl(x.v)} µSv/h · ${STUFEN[stufe(x.v)].name}`}`;
+          return `<button class="tag" title="${text}" aria-label="${text}">${x.v == null ? "" : `<i style="height:${Math.max(2, (x.v / oben) * 100)}%;background:${STUFEN[stufe(x.v)].farbe}"></i>`}</button>`;
+        }).join("")}
+      </div>
+      <div class="achse"><span>${datum(t[0])}</span><span>${datum(t[Math.floor(TAGE / 2)])}</span><span>heute</span></div>
+      <div class="info">${info}</div>`);
+    el.querySelectorAll(".tag").forEach((b) => b.addEventListener("click", () => (el.querySelector(".info").textContent = b.title)));
   }
 
   _ereignisse() {
     const r = this.shadowRoot;
     const karte = r.querySelector(".karte");
-    r.querySelector("details").addEventListener("toggle", (e) => (this._liste = e.target.open));
+    r.querySelector("details.liste").addEventListener("toggle", (e) => (this._liste = e.target.open));
+    r.querySelectorAll("details.falt").forEach((d) => d.addEventListener("toggle", () => {
+      this._offen[d.dataset.teil] = d.open;
+      if (d.open && d.dataset.teil === "history") this._verlauf();
+    }));
     r.querySelectorAll(".knoepfe button").forEach((b) => b.addEventListener("click", () => {
       const d = Number(b.dataset.z);
       if (d) this._z = Math.min(14, Math.max(6, this._z + d));
@@ -249,6 +371,11 @@ class BfsStrahlungCard extends HTMLElement {
       m.style.cssText = `left:${px(s.lon, z) - x0}px;top:${py(s.lat, z) - y0}px;--f:${STUFEN[i].farbe};color:${schrift(i)}`;
       m.addEventListener("click", () => {
         this.shadowRoot.querySelector(".wahl").textContent = `${s.name}: ${zahl(s.wert)} µSv/h · ${Math.round(s.km)} km · ${STUFEN[i].name}`;
+        const passend = sensoren(this._hass, this._config.zone).find((x) => entfernung(x.lat, x.lon, s.lat, s.lon) < 0.6);
+        if (passend) {
+          this._wahlSensor = passend.id;
+          this._verlauf();
+        }
       });
       teile.push(m);
     });
@@ -296,6 +423,23 @@ const CSS = `
   .osm { position: absolute; right: 0; bottom: 0; padding: 1px 6px; background: #000a; color: #ddd; font-size: 10px; text-decoration: none; }
   .wahl { font-size: 13px; margin-top: 6px; min-height: 1em; }
   .abschnitt { font-size: 16px; font-weight: 500; margin: 8px 0; }
+  .verlauf { margin-bottom: 14px; }
+  details.falt { margin-bottom: 10px; }
+  details.falt > summary { margin-bottom: 4px; }
+  details.falt[open] > summary { margin-bottom: 10px; }
+  .reiter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .reiter button { padding: 4px 10px; border-radius: 12px; font-size: 12px; background: var(--secondary-background-color, #8883); color: var(--primary-text-color); }
+  .reiter button.an { background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
+  .wer, .info, .leer { font-size: 12px; color: var(--secondary-text-color); }
+  .leer { padding: 8px 0; }
+  .leer a { color: var(--primary-color, #03a9f4); }
+  .diagramm { position: relative; display: flex; align-items: stretch; gap: 2px; height: 110px; margin-top: 8px; border-bottom: 1px solid var(--divider-color); }
+  .tag { flex: 1; min-width: 0; display: flex; align-items: flex-end; padding: 0; background: none; }
+  .tag i { display: block; width: 100%; border-radius: 2px 2px 0 0; }
+  .tag:hover i, .tag:focus-visible i { filter: brightness(1.25); }
+  .grenze { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--secondary-text-color); opacity: .7; pointer-events: none; }
+  .grenze span { position: absolute; right: 0; bottom: 1px; font-size: 10px; color: var(--secondary-text-color); }
+  .achse { display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); margin: 3px 0; }
   .hoechst { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
   .skala { position: relative; display: flex; height: 14px; margin-bottom: 10px; }
   .skala i { flex: 1; }
@@ -352,14 +496,26 @@ class BfsStrahlungCardEditor extends HTMLElement {
       this.appendChild(this._form);
     }
     const { tile_url, tile_attribution, ...sichtbar } = STANDARD;
+    const stationen = sensoren(this._hass, this._config.zone ?? STANDARD.zone);
+    const optionen = [
+      { value: "auto", label: "Automatisch (nächstgelegene)" },
+      ...stationen.map((x) => ({ value: x.id, label: Number.isFinite(x.km) ? `${x.name} (${Math.round(x.km)} km)` : x.name })),
+    ];
+    // Schema nur bei geänderter Stationsliste neu setzen, sonst schließt sich die Auswahlliste
+    const merkmal = JSON.stringify(optionen);
     this._form.hass = this._hass;
     this._form.data = { ...sichtbar, ...this._config };
+    if (merkmal === this._merkmal) return;
+    this._merkmal = merkmal;
     this._form.schema = [
       { name: "title", selector: { text: {} } },
       { name: "zone", selector: { entity: { domain: "zone" } } },
       { name: "radius_km", selector: { number: { min: 10, max: 200, step: 5, mode: "slider" } } },
       { name: "map_height", selector: { number: { min: 250, max: 700, step: 10, mode: "slider" } } },
       { name: "dark_map", selector: { boolean: {} } },
+      { name: "history", selector: { select: { mode: "dropdown", options: ANZEIGE } } },
+      { name: "history_entity", selector: { select: { mode: "dropdown", options: optionen } } },
+      { name: "explanation", selector: { select: { mode: "dropdown", options: ANZEIGE } } },
     ];
   }
 }

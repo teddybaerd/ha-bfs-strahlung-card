@@ -1,6 +1,6 @@
 # <img src="https://raw.githubusercontent.com/teddybaerd/ha-bfs-strahlung-card/main/images/icon.svg" alt="" width="40" align="top"> BfS Strahlung Card
 
-Dashboard-Karte für Home Assistant: aktuelle **Gamma-Ortsdosisleistung (ODL)** aller Messstationen des Bundesamts für Strahlenschutz in deinem Umkreis, mit Karte, Einordnung und Stationsliste. Keine Integration, keine Sensoren nötig.
+Dashboard-Karte für Home Assistant: aktuelle **Gamma-Ortsdosisleistung (ODL)** aller Messstationen des Bundesamts für Strahlenschutz in deinem Umkreis, mit Karte, 30-Tage-Verlauf, Einordnung und Stationsliste. Für die aktuellen Werte sind keine Integration und keine Sensoren nötig, nur der Verlauf braucht eine [Integration](#verlauf-30-tage).
 
 > Entwickelt von [teddybaerd](https://github.com/teddybaerd) mit Unterstützung von **Claude** (KI-Assistent von Anthropic).
 
@@ -15,7 +15,9 @@ Dashboard-Karte für Home Assistant: aktuelle **Gamma-Ortsdosisleistung (ODL)** 
 - Kopfbereich mit der Stufe des höchsten Werts im Umkreis
 - Nächste Station, Höchstwert und Mittelwert
 - Verschieb- und zoombare Karte mit allen Messwerten
+- 30-Tage-Verlauf direkt unter der Karte, farbig nach Stufe
 - „Wo wir stehen“: Skala mit Erklärung der Stufen
+- Verlauf und Erklärung jeweils angezeigt, eingeklappt oder ausgeblendet
 - Stationsliste nach Entfernung
 - Grafischer Editor, kein Build-Schritt, Abruf alle 15 Minuten
 
@@ -28,6 +30,16 @@ Dashboard-Karte für Home Assistant: aktuelle **Gamma-Ortsdosisleistung (ODL)** 
 
 **Manuell:** `ha-bfs-strahlung-card.js` nach `/config/www/` kopieren und unter Einstellungen → Dashboards → Ressourcen `/local/ha-bfs-strahlung-card.js` als *JavaScript-Modul* hinzufügen.
 
+## Verlauf (30 Tage)
+
+Die Karte selbst speichert nichts. Der Verlauf nutzt die Langzeitstatistiken von Home Assistant und braucht dafür die Integration **[BfS ODL (Q14siX/bfs_odl)](https://github.com/Q14siX/bfs_odl)** (eigenes Projekt eines anderen Autors, separat zu installieren):
+
+1. Integration als benutzerdefiniertes Repository (Typ *Integration*) installieren und Home Assistant neu starten
+2. Unter Einstellungen → Geräte & Dienste die Integration **BfS ODL** hinzufügen und die gewünschten Stationen wählen
+3. Die Karte findet die Sensoren selbst
+
+Je Tag zeigt ein Balken das **Tagesmaximum** in der Farbe der Stufe. Vorausgewählt ist die nächstgelegene Station mit Sensor. Im Editor lässt sich eine andere fest einstellen, in der Karte kann man zusätzlich per Schaltfläche oder durch Antippen einer Marke wechseln. Der Verlauf beginnt erst ab Einrichtung der Integration. Ohne Integration steht dort nur ein Hinweis (ausblendbar mit `history: hidden`).
+
 ## Konfiguration
 
 ```yaml
@@ -37,6 +49,9 @@ zone: zone.home         # Mittelpunkt von Umkreis und Karte
 radius_km: 50           # Umkreis in km
 map_height: 400         # Kartenhöhe in Pixeln
 dark_map: true          # Karte abdunkeln
+explanation: show       # „Wo wir stehen“: show | collapsed | hidden
+history: show           # 30-Tage-Verlauf: show | collapsed | hidden
+history_entity: auto    # auto = nächstgelegene, sonst Sensor, z. B. sensor.meine_station_gamma_odl_1h
 # Nur bei eigenem Kachelserver (nur per YAML):
 # tile_url: https://tiles.example.org/{z}/{x}/{y}.png
 # tile_attribution: "© OpenStreetMap-Mitwirkende, Anbietername"
@@ -73,7 +88,7 @@ dark_map: true          # Karte abdunkeln
 
 ## English
 
-Home Assistant dashboard card showing the current **ambient gamma dose rate** of all stations of the German Federal Office for Radiation Protection (BfS) around a zone, with map, levels and station list. No integration needed. The card UI is in German.
+Home Assistant dashboard card showing the current **ambient gamma dose rate** of all stations of the German Federal Office for Radiation Protection (BfS) around a zone, with map, 30-day history, levels and station list. Current values need no integration; the history uses long-term statistics of the sensors from [Q14siX/bfs_odl](https://github.com/Q14siX/bfs_odl). The card UI is in German.
 
 > Developed by [teddybaerd](https://github.com/teddybaerd) with the help of **Claude** (AI assistant by Anthropic).
 
