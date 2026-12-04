@@ -1,4 +1,4 @@
-# BfS Strahlung Card
+# <img src="https://raw.githubusercontent.com/teddybaerd/ha-bfs-strahlung-card/main/images/icon.svg" alt="" width="40" align="top"> BfS Strahlung Card
 
 Dashboard-Karte für Home Assistant: aktuelle **Gamma-Ortsdosisleistung (ODL)** aller Messstationen des Bundesamts für Strahlenschutz in deinem Umkreis, mit Karte, Einordnung und Stationsliste. Keine Integration, keine Sensoren nötig.
 
