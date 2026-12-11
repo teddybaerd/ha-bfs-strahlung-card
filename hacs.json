@@ -1,4 +1,6 @@
 {
   "name": "BfS Strahlung Card",
-  "filename": "ha-bfs-strahlung-card.js"
+  "filename": "ha-bfs-strahlung-card.js",
+  "render_readme": true,
+  "homeassistant": "2026.7.0"
 }
